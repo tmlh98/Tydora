@@ -3137,9 +3137,10 @@ export default function Settings({ onClose }: { onClose?: () => void }) {
             ? Math.min(2.4, Math.max(1.2, Math.round(parsed.codeLineHeight * 10) / 10))
             : DEFAULT_GENERAL.codeLineHeight,
         sidebarTabPlacement: normalizeSidebarTabPlacement(parsed.sidebarTabPlacement),
+        // 与 App 侧 normalizeRecentFilesLimit 保持一致：上限即最近文件存储上限 50
         recentFilesLimit:
           typeof parsed.recentFilesLimit === "number" && parsed.recentFilesLimit > 0
-            ? Math.min(200, Math.round(parsed.recentFilesLimit))
+            ? Math.min(50, Math.round(parsed.recentFilesLimit))
             : DEFAULT_GENERAL.recentFilesLimit,
         showFileIcons:
           typeof parsed.showFileIcons === "boolean"

@@ -344,8 +344,47 @@ export async function saveImageToLocal(
 
 // ── 文档改名 / 首次保存后的图片目录迁移 ──
 
-const MD_IMAGE_REF_RE = /(!\[[^\]]*\]\(\s*<?)([^)>\s]+)(>?[^)]*\))/g;
+// 路径组兼容三种写法：<带空格路径>、反斜杠转义空格、普通无空格路径
+const MD_IMAGE_REF_RE =
+  /(!\[[^\]]*\]\(\s*)(<[^>]*>|(?:\\[\s\S]|[^)\s\\])+)(\s*(?:"[^"]*"|'[^']*')?\s*\))/g;
 const HTML_IMG_REF_RE = /(<img\s+[^>]*src=["'])([^"']+)(["'])/gi;
+
+/** 只在代码围栏之外执行替换，避免把文档里的示例代码一并改写 */
+function mapOutsideFences(
+  content: string,
+  re: RegExp,
+  mapper: (pre: string, ref: string, post: string) => string,
+): string {
+  // 同时识别 ``` 与 ~~~ 两种围栏写法
+  const parts = content.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g);
+  return parts
+    .map((part, i) =>
+      i % 2 === 1
+        ? part
+        : part.replace(re, (_full, pre: string, ref: string, post: string) => mapper(pre, ref, post)),
+    )
+    .join("");
+}
+
+/** 拆掉 Markdown 图片路径的包裹（<...> 或反斜杠转义），并提供恢复包裹的函数 */
+function unwrapImageRef(raw: string): { path: string; wrap: (next: string) => string } {
+  if (raw.startsWith("<") && raw.endsWith(">")) {
+    return {
+      path: raw.slice(1, -1),
+      wrap: (next) => (/[\s<>]/.test(next) ? `<${next}>` : next),
+    };
+  }
+  if (raw.includes("\\ ")) {
+    return {
+      path: raw.replace(/\\ /g, " "),
+      wrap: (next) => (/\s/.test(next) ? next.replace(/ /g, "\\ ") : next),
+    };
+  }
+  return {
+    path: raw,
+    wrap: (next) => (/[\s<>]/.test(next) ? `<${next}>` : next),
+  };
+}
 
 interface ImageDirMove {
   fromDir: string;
@@ -364,27 +403,77 @@ function pathKey(p: string): string {
   return p.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
 }
 
-/** 整体搬迁文档隔离目录；目标已存在时逐文件合并 */
-async function moveImageDir(fromDir: string, toDir: string): Promise<Map<string, string>> {
-  if (!(await exists(toDir))) {
+/**
+ * 搬迁文档隔离目录；目标已存在时逐文件合并。
+ * onlyFiles 用于「未保存文档共用的 untitled 目录」：只搬正文实际引用的文件，
+ * 不整目录改名，避免把其它未保存文档的图片一起带走。
+ */
+async function moveImageDir(
+  fromDir: string,
+  toDir: string,
+  onlyFiles?: Set<string>,
+): Promise<Map<string, string>> {
+  if (!(await exists(fromDir))) return new Map();
+  if (!onlyFiles && !(await exists(toDir))) {
     await ensureDir(dirName(toDir));
     await rename(fromDir, toDir);
     return new Map();
   }
+  await ensureDir(toDir);
   const fileMap = new Map<string, string>();
   const entries = await readDir(fromDir);
   for (const entry of entries) {
     if (!entry.name || entry.isDirectory) continue;
+    if (onlyFiles && !onlyFiles.has(entry.name)) continue;
     const targetName = await findAvailableFilename(toDir, entry.name);
     await rename(joinPath(fromDir, entry.name), joinPath(toDir, targetName));
     fileMap.set(entry.name, targetName);
   }
-  try {
-    await remove(fromDir);
-  } catch {
-    // 目录未清空（含子目录）时保留，不影响已搬移的图片
+  if (!onlyFiles) {
+    try {
+      await remove(fromDir);
+    } catch {
+      // 目录未清空（含子目录）时保留，不影响已搬移的图片
+    }
   }
   return fileMap;
+}
+
+/** 收集正文中直接位于 fromDir 下的图片文件名（保持原始大小写） */
+function collectReferencedNames(
+  content: string,
+  docDir: string,
+  vaultPath: string | null,
+  fromDir: string,
+): Set<string> {
+  const names = new Set<string>();
+  const fromFwd = fromDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const prefix = `${fromFwd.toLowerCase()}/`;
+  const addIfUnder = (abs: string) => {
+    const absFwd = abs.replace(/\\/g, "/");
+    if (!absFwd.toLowerCase().startsWith(prefix)) return;
+    const rest = absFwd.slice(fromFwd.length + 1);
+    // 只认直接子文件；子目录里的图片保持原样
+    if (rest && !rest.includes("/")) names.add(rest);
+  };
+  const collect = (ref: string) => {
+    if (isExternalRef(ref)) return;
+    const resolved = resolveRefAbs(ref, docDir, vaultPath);
+    addIfUnder(resolved);
+    // 与 rewriteContentRefs 保持一致：POSIX 绝对路径兜底
+    if (ref.startsWith("/") && !resolved.startsWith("/")) addIfUnder(ref);
+  };
+  const collectMd = (pre: string, rawRef: string, post: string) => {
+    collect(unwrapImageRef(rawRef).path);
+    return pre + rawRef + post;
+  };
+  const collectHtml = (pre: string, ref: string, post: string) => {
+    collect(ref);
+    return pre + ref + post;
+  };
+  mapOutsideFences(content, MD_IMAGE_REF_RE, collectMd);
+  mapOutsideFences(content, HTML_IMG_REF_RE, collectHtml);
+  return names;
 }
 
 /** 按应用现有的引用解析规则，把 ref 还原为绝对路径 */
@@ -398,15 +487,14 @@ function resolveRefAbs(ref: string, docDir: string, vaultPath: string | null): s
 
 function rewriteContentRefs(
   content: string,
-  docDir: string,
+  oldDocDir: string | null,
+  newDocDir: string,
   vaultPath: string | null,
   moves: ImageDirMove[],
   pathStyle: ImagePathStyle,
 ): { content: string; updated: number } {
   let updated = 0;
-  const mapRef = (ref: string): string => {
-    if (isExternalRef(ref)) return ref;
-    const resolved = resolveRefAbs(ref, docDir, vaultPath);
+  const matchMove = (resolved: string): string | null => {
     const resolvedKey = pathKey(resolved);
     for (const move of moves) {
       const fromKey = pathKey(move.fromDir);
@@ -418,13 +506,33 @@ function rewriteContentRefs(
       if (renamed) rest = renamed + rest.slice(head.length);
       const newAbs = rest ? joinPath(move.toDir, rest) : move.toDir;
       updated++;
-      return buildMarkdownRef(newAbs, docDir, pathStyle);
+      return buildMarkdownRef(newAbs, newDocDir, pathStyle);
+    }
+    return null;
+  };
+  const mapRef = (ref: string): string => {
+    if (isExternalRef(ref)) return ref;
+    // 正文里的相对引用是相对「迁移前」的文档目录，解析必须用旧目录；
+    // 生成新引用时才用新目录换算相对路径
+    const resolved = resolveRefAbs(ref, oldDocDir ?? newDocDir, vaultPath);
+    const hit = matchMove(resolved);
+    if (hit !== null) return hit;
+    // POSIX 绝对路径兜底："/home/..." 可能被同步解析成仓库根相对，
+    // 匹配不到时再按原始绝对路径试一次，避免 macOS/Linux 下迁移后断链
+    if (ref.startsWith("/") && !resolved.startsWith("/")) {
+      const hitAbs = matchMove(ref);
+      if (hitAbs !== null) return hitAbs;
     }
     return ref;
   };
 
-  let out = content.replace(MD_IMAGE_REF_RE, (_full, pre: string, ref: string, post: string) => pre + mapRef(ref) + post);
-  out = out.replace(HTML_IMG_REF_RE, (_full, pre: string, ref: string, post: string) => pre + mapRef(ref) + post);
+  let out = mapOutsideFences(content, MD_IMAGE_REF_RE, (pre, rawRef, post) => {
+    const { path, wrap } = unwrapImageRef(rawRef);
+    const next = mapRef(path);
+    // 未改写时保留原始写法；改写后按内容决定是否需要 <...> 包裹
+    return pre + (next === path ? rawRef : wrap(next)) + post;
+  });
+  out = mapOutsideFences(out, HTML_IMG_REF_RE, (pre, ref, post) => pre + mapRef(ref) + post);
   return { content: out, updated };
 }
 
@@ -455,22 +563,8 @@ export async function migrateDocImageFolder(params: {
     if (fromRoot && toRoot) rootPairs.push({ fromRoot, toRoot });
   }
 
-  const moves: ImageDirMove[] = [];
-  const seen = new Set<string>();
-  for (const { fromRoot, toRoot } of rootPairs) {
-    const fromDir = joinPath(fromRoot, oldFolder);
-    const key = pathKey(fromDir);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const toDir = joinPath(toRoot, newFolder);
-    if (pathKey(toDir) === key) continue;
-    if (!(await exists(fromDir))) continue;
-    const fileMap = await moveImageDir(fromDir, toDir);
-    moves.push({ fromDir, toDir, fileMap });
-  }
-
-  if (moves.length === 0) return { newContent: null, refsUpdated: 0 };
-
+  // 先读内容：未保存文档共用一个 untitled 目录，需要按正文引用精确迁移，
+  // 否则保存其中一个会把另一个未保存文档的图片一起搬走
   let content = params.docContent ?? null;
   if (content === null) {
     for (const p of [newDocPath, oldDocPath]) {
@@ -483,10 +577,35 @@ export async function migrateDocImageFolder(params: {
       }
     }
   }
+  // 未保存文档读不到内容时无法判断图片归属，宁可不迁移
+  if (oldDocPath === null && content === null) return { newContent: null, refsUpdated: 0 };
+
+  const moves: ImageDirMove[] = [];
+  const seen = new Set<string>();
+  for (const { fromRoot, toRoot } of rootPairs) {
+    const fromDir = joinPath(fromRoot, oldFolder);
+    const key = pathKey(fromDir);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const toDir = joinPath(toRoot, newFolder);
+    if (pathKey(toDir) === key) continue;
+    if (!(await exists(fromDir))) continue;
+    // 未保存文档：只迁移正文实际引用的文件，保留同目录下其它文档的图片
+    const onlyFiles =
+      oldDocPath === null && content !== null
+        ? collectReferencedNames(content, oldDocDir ?? newDocDir, vaultPath, fromDir)
+        : undefined;
+    if (onlyFiles && onlyFiles.size === 0) continue;
+    const fileMap = await moveImageDir(fromDir, toDir, onlyFiles);
+    moves.push({ fromDir, toDir, fileMap });
+  }
+
+  if (moves.length === 0) return { newContent: null, refsUpdated: 0 };
   if (content === null) return { newContent: null, refsUpdated: 0 };
 
   const rewritten = rewriteContentRefs(
     content,
+    oldDocDir,
     newDocDir,
     vaultPath,
     moves,

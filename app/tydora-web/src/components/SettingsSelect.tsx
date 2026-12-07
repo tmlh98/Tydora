@@ -95,10 +95,12 @@ export function SettingsSelect({
     };
   }, [open]);
 
-  const selected = useMemo(
-    () => options.find((o) => o.value === value) ?? options[0],
-    [options, value],
-  );
+  const selected = useMemo(() => {
+    const found = options.find((o) => o.value === value);
+    if (found) return found;
+    // 非预设值（旧数据/手改）时显示真实值，避免冒充第一项造成误导
+    return value ? { value, label: value } : options[0];
+  }, [options, value]);
 
   const select = (next: string) => {
     onChange(next);

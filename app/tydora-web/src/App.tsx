@@ -130,6 +130,81 @@ const PINNED_ITEMS_KEY = "zmd-pinned-toolbar-items";
 // 最近访问文件的存储上限（实际显示条数由通用设置 recentFilesLimit 决定）
 const MAX_RECENT_FILES = 50;
 
+/** 「最近打开」显示条数归一化：1..MAX_RECENT_FILES，默认 20 */
+function normalizeRecentFilesLimit(value: unknown): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.round(value) : 20;
+  return Math.min(MAX_RECENT_FILES, Math.max(1, n));
+}
+
+/**
+ * 解析并校验「最近访问文件」的持久化内容。
+ * localStorage 可能被旧版本、其它窗口或手动修改写坏，这里统一收敛为
+ * Record<string, string[]>，避免 null / 非数组值在渲染期触发崩溃。
+ */
+function parseRecentFiles(rawJson: string | null): Record<string, string[]> {
+  if (!rawJson) return {};
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawJson);
+  } catch {
+    return {};
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [vaultPath, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!vaultPath || !Array.isArray(list)) continue;
+    const files = list
+      .filter((p): p is string => typeof p === "string" && p.length > 0)
+      .slice(0, MAX_RECENT_FILES);
+    if (files.length > 0) out[vaultPath] = files;
+  }
+  return out;
+}
+
+function loadRecentFilesFromStorage(): Record<string, string[]> {
+  try {
+    return parseRecentFiles(localStorage.getItem(RECENT_FILES_KEY));
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 合并两个窗口的最近文件表：以 incoming 为较新的一份排在前面，
+ * 其余条目按原顺序追加，按 vault 去重并限量。无变化时返回原引用，
+ * 避免触发多余的持久化写入 / 渲染。
+ */
+function mergeRecentFiles(
+  prev: Record<string, string[]>,
+  incoming: Record<string, string[]>,
+): Record<string, string[]> {
+  let changed = false;
+  const next: Record<string, string[]> = { ...prev };
+  for (const [vaultPath, list] of Object.entries(incoming)) {
+    const existing = next[vaultPath] ?? [];
+    const merged = [...list, ...existing.filter((p) => !list.includes(p))].slice(0, MAX_RECENT_FILES);
+    if (merged.length !== existing.length || merged.some((p, i) => p !== existing[i])) {
+      next[vaultPath] = merged;
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
+
+/** 移除已不存在仓库对应的最近文件键，避免陈旧路径永久残留 */
+function pruneRecentFiles(
+  prev: Record<string, string[]>,
+  validPaths: Set<string>,
+): Record<string, string[]> {
+  const keys = Object.keys(prev);
+  if (keys.every((k) => validPaths.has(k))) return prev;
+  const next: Record<string, string[]> = {};
+  for (const k of keys) {
+    if (validPaths.has(k)) next[k] = prev[k];
+  }
+  return next;
+}
+
 // 判断文件是否为可编辑的文本文件
 function isEditableFile(fileName: string): boolean {
   const ext = fileName.split(".").pop()?.toLowerCase() || "";
@@ -482,9 +557,7 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
   // 文件树是否显示文件类型图标（通用设置，默认开启）
   const [showFileIcons, setShowFileIcons] = useState(() => s.showFileIcons ?? true);
   // 「最近打开」侧栏面板最多显示条数（通用设置 → 侧栏设置）
-  const [recentFilesLimit, setRecentFilesLimit] = useState(() =>
-    typeof s.recentFilesLimit === "number" && s.recentFilesLimit > 0 ? s.recentFilesLimit : 20,
-  );
+  const [recentFilesLimit, setRecentFilesLimit] = useState(() => normalizeRecentFilesLimit(s.recentFilesLimit));
   // 传递给 Sidebar 的"切到大纲"触发器（每次自增促使 Sidebar 切 tab）
   const [outlineTrigger, setOutlineTrigger] = useState(0);
   // Ctrl+滚轮调整字号时的右上角提示（停止滚动 1.5s 后自动消失）
@@ -575,7 +648,7 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
           setShowFileIcons(settings.showFileIcons);
         }
         if (typeof settings.recentFilesLimit === 'number' && settings.recentFilesLimit > 0) {
-          setRecentFilesLimit(Math.min(200, Math.round(settings.recentFilesLimit)));
+          setRecentFilesLimit(normalizeRecentFilesLimit(settings.recentFilesLimit));
         }
         document.documentElement.dataset.codeBlockToolbar =
           settings.codeBlockToolbarStyle === "classic" ? "classic" : "minimal";
@@ -1003,19 +1076,37 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
   }, [pinnedItems]);
 
   // 最近访问的文件列表（按仓库路径分组）
-  const [recentFiles, setRecentFiles] = useState<Record<string, string[]>>(() => {
-    try {
-      const saved = localStorage.getItem(RECENT_FILES_KEY);
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
-  });
+  const [recentFiles, setRecentFiles] = useState<Record<string, string[]>>(loadRecentFilesFromStorage);
 
   // Persist recent files
   useEffect(() => {
     localStorage.setItem(RECENT_FILES_KEY, JSON.stringify(recentFiles));
   }, [recentFiles]);
+
+  // 多窗口：其它窗口写入最近文件后按 vault 合并进来，避免整份覆盖丢条目
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== RECENT_FILES_KEY) return;
+      const incoming = parseRecentFiles(e.newValue);
+      setRecentFiles((prev) => mergeRecentFiles(prev, incoming));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  // 记录一次「文件打开」：按仓库分组、去重并置顶（无变化时保持原引用）
+  const recordRecentFile = useCallback((path: string) => {
+    const vaultPath = activeVaultIndex >= 0 ? vaults[activeVaultIndex]?.path : null;
+    if (!vaultPath) return;
+    setRecentFiles((prev) => {
+      const existing = prev[vaultPath] ?? [];
+      const updated = [path, ...existing.filter((p) => p !== path)].slice(0, MAX_RECENT_FILES);
+      if (updated.length === existing.length && updated.every((p, i) => p === existing[i])) {
+        return prev;
+      }
+      return { ...prev, [vaultPath]: updated };
+    });
+  }, [activeVaultIndex, vaults]);
 
   // 侧栏「最近打开」面板：清空 / 移除单条（作用于当前激活仓库）
   const clearRecentFiles = useCallback(() => {
@@ -1064,8 +1155,12 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
   // 监听管理仓库窗口的变更事件（实时同步）
   useEffect(() => {
     const unlisten = listen<{ vaults: VaultInfo[]; activeIndex: number }>("vaults-changed", (event) => {
-      setVaults(event.payload.vaults);
+      const nextVaults = event.payload.vaults;
+      setVaults(nextVaults);
       setActiveVaultIndex(event.payload.activeIndex);
+      // 仓库列表变化后清理已删除仓库的「最近打开」记录
+      const validPaths = new Set(nextVaults.map((v) => v.path));
+      setRecentFiles((prev) => pruneRecentFiles(prev, validPaths));
     });
     return () => { unlisten.then(fn => fn()); };
   }, []);
@@ -1743,13 +1838,23 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
   // ── Vault callbacks ──
 
   const handleRemoveVault = useCallback((index: number) => {
+    const removedPath = vaults[index]?.path;
     setVaults((prev) => prev.filter((_, i) => i !== index));
     setActiveVaultIndex((prev) => {
       if (prev === index) return -1;
       if (prev > index) return prev - 1;
       return prev;
     });
-  }, []);
+    // 同步清掉该仓库的「最近打开」记录，避免陈旧路径永久残留
+    if (removedPath) {
+      setRecentFiles((prev) => {
+        if (!(removedPath in prev)) return prev;
+        const next = { ...prev };
+        delete next[removedPath];
+        return next;
+      });
+    }
+  }, [vaults]);
 
   // ── File tree callbacks ──
 
@@ -2029,18 +2134,7 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
       isNavigatingHistoryRef.current = false;
 
       // 更新最近访问文件列表
-      const activeVault = activeVaultIndex >= 0 ? vaults[activeVaultIndex] : null;
-      if (activeVault) {
-        setRecentFiles((prev) => {
-          const vaultPath = activeVault.path;
-          const existingRecent = prev[vaultPath] || [];
-          // 移除已存在的该文件（避免重复）
-          const filtered = existingRecent.filter((p) => p !== path);
-          // 将新文件添加到最前面
-          const updated = [path, ...filtered].slice(0, MAX_RECENT_FILES);
-          return { ...prev, [vaultPath]: updated };
-        });
-      }
+      recordRecentFile(path);
 
       // 文件打开完成后：延迟 focus 到目标编辑器窗格（等 React re-render 完，handle 已注册到 paneHandlesRef）
       setTimeout(() => {
@@ -2056,7 +2150,7 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
     } catch (e) {
       console.error(t("app.error.openFileFailed"), e);
     }
-  }, [activeVaultIndex, vaults, t, updateBuffer]);
+  }, [activeVaultIndex, vaults, t, recordRecentFile]);
   // 转发 openFile 给在上方定义的 handleSelectFile（避免“先使用后声明”）
   openFileRef.current = openFile;
 
@@ -2295,10 +2389,8 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
     if (!fileName || !isCurrentFileMarkdown || canvasFilePath || previewFilePath) return;
     const name = path.split(/[/\\]/).pop() || path;
     if (!isMarkdownFile(name)) return; // 仅支持 Markdown 在新面板打开
+    const myGeneration = ++paneOpGenerationRef.current;
     try {
-      const currentPanes = panesRef.current;
-      const activeId = activePaneIdRef.current;
-      const active = currentPanes.find((p) => p.id === activeId) ?? currentPanes[0];
       // 准备目标缓冲：复用已打开的同名文件缓冲（同步），否则读取文件新建缓冲
       const existing = findTabByPath(buffersRef.current, path);
       let bufferId: string;
@@ -2306,10 +2398,16 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
         bufferId = existing.id;
       } else {
         const text = await readTextFile(path);
+        // 等待期间若有更新的一次窗格操作，丢弃本次结果
+        if (paneOpGenerationRef.current !== myGeneration) return;
         const newBuf: FileBuffer = { id: bid(), fileName: path, content: text, savedContent: text, modified: false };
         setBuffers((bs) => [...bs, newBuf]);
         bufferId = newBuf.id;
       }
+      // await 之后重新读取窗格状态，避免使用过期快照
+      const currentPanes = panesRef.current;
+      const activeId = activePaneIdRef.current;
+      const active = currentPanes.find((p) => p.id === activeId) ?? currentPanes[0];
       // 活动窗格是否与另一窗格共享同一缓冲（即存在同步副本）
       const hasSyncedSibling = currentPanes.some((p) => p.id !== active.id && p.bufferId === active.bufferId);
       let focusPaneId: string;
@@ -2345,17 +2443,8 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
         focusPaneId = newPane.id;
       }
 
-      // 匿名统计 + 更新最近访问文件列表
-      const activeVault = activeVaultIndex >= 0 ? vaults[activeVaultIndex] : null;
-      if (activeVault) {
-        setRecentFiles((prev) => {
-          const vaultPath = activeVault.path;
-          const existingRecent = prev[vaultPath] || [];
-          const filtered = existingRecent.filter((p) => p !== path);
-          const updated = [path, ...filtered].slice(0, MAX_RECENT_FILES);
-          return { ...prev, [vaultPath]: updated };
-        });
-      }
+      // 更新最近访问文件列表
+      recordRecentFile(path);
       // 延迟聚焦目标窗格的编辑器，等待挂载
       setTimeout(() => {
         paneHandlesRef.current[focusPaneId]?.focus();
@@ -2363,7 +2452,7 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
     } catch (e) {
       console.error(t("app.error.openFileFailed"), e);
     }
-  }, [fileName, isCurrentFileMarkdown, canvasFilePath, previewFilePath, activeVaultIndex, vaults, t]);
+  }, [fileName, isCurrentFileMarkdown, canvasFilePath, previewFilePath, activeVaultIndex, vaults, t, recordRecentFile]);
 
   // QuickOpen 的 Ctrl+\ / Ctrl+-：
   // 把选中文件在激活编辑器的指定方向（Ctrl+\ 右侧 / Ctrl+- 下方）分屏打开，
@@ -2375,11 +2464,8 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
     if (canvasFilePath || previewFilePath) return;
     const name = path.split(/[/\\]/).pop() || path;
     if (!isMarkdownFile(name)) return;
+    const myGeneration = ++paneOpGenerationRef.current;
     try {
-      const activeId = activePaneIdRef.current;
-      const currentPanes = panesRef.current;
-      const active = currentPanes.find((p) => p.id === activeId) ?? currentPanes[0];
-
       // 准备新文件的 buffer：复用已打开的同名文件缓冲（同步视图），否则读取新建
       const existing = findTabByPath(buffersRef.current, path);
       let bufferId: string;
@@ -2387,10 +2473,17 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
         bufferId = existing.id;
       } else {
         const text = await readTextFile(path);
+        // 等待期间若有更新的一次窗格操作，丢弃本次结果
+        if (paneOpGenerationRef.current !== myGeneration) return;
         const newBuf: FileBuffer = { id: bid(), fileName: path, content: text, savedContent: text, modified: false };
         setBuffers((bs) => [...bs, newBuf]);
         bufferId = newBuf.id;
       }
+
+      // await 之后重新读取窗格状态，避免使用过期快照
+      const activeId = activePaneIdRef.current;
+      const currentPanes = panesRef.current;
+      const active = currentPanes.find((p) => p.id === activeId) ?? currentPanes[0];
 
       // 新建 pane 绑定新文件 buffer
       const newPane: Pane = { id: pid(), kind: "editor", bufferId, mode: active.mode };
@@ -2407,17 +2500,8 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
 
       setActivePaneId(newPane.id);
 
-      // 匿名统计 + 更新最近访问文件列表
-      const activeVault = activeVaultIndex >= 0 ? vaults[activeVaultIndex] : null;
-      if (activeVault) {
-        setRecentFiles((prev) => {
-          const vaultPath = activeVault.path;
-          const existingRecent = prev[vaultPath] || [];
-          const filtered = existingRecent.filter((p) => p !== path);
-          const updated = [path, ...filtered].slice(0, MAX_RECENT_FILES);
-          return { ...prev, [vaultPath]: updated };
-        });
-      }
+      // 更新最近访问文件列表
+      recordRecentFile(path);
 
       // 延迟聚焦新窗格编辑器，等待挂载
       setTimeout(() => {
@@ -2426,7 +2510,7 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
     } catch (e) {
       console.error(t("app.error.openFileFailed"), e);
     }
-  }, [canvasFilePath, previewFilePath, activeVaultIndex, vaults, t]);
+  }, [canvasFilePath, previewFilePath, activeVaultIndex, vaults, t, recordRecentFile]);
 
   // 关闭指定窗格：从布局树移除对应 leaf，并压缩只剩 1 个孩子的空组。
   // 若为激活窗格，焦点切到相邻 leaf；同时清理孤儿缓冲。至少保留一个窗格。
@@ -3761,6 +3845,8 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
 
   const pendingHeadingRef = useRef<string | null>(null);
   const openFileGenerationRef = useRef(0);
+  // 窗格操作（新面板 / 分屏打开）代际号：后发起的操作会让先前未完成的读取失效
+  const paneOpGenerationRef = useRef(0);
   const title = fileName && typeof fileName === "string" ? fileName.split(/[/\\]/).pop() || "untitled.md" : "Tydora";
   // 标题栏始终反映激活窗格缓冲的文件与保存状态（N 窗格模型下不再区分 A/B）
   const displayedFileName = fileName;
@@ -4835,9 +4921,13 @@ function App({ initialFilePath, initialVaultPath }: { initialFilePath?: string |
       {/* 快速打开文件弹窗 */}
       {quickOpenOpen && (
         <QuickOpen
-          vault={activeVaultIndex >= 0 ? vaults[activeVaultIndex] : null}
+          vault={activeVaultIndex >= 0 ? (vaults[activeVaultIndex] ?? null) : null}
           vaults={vaults}
-          recentFiles={activeVaultIndex >= 0 ? recentFiles[vaults[activeVaultIndex].path] || [] : []}
+          recentFiles={
+            activeVaultIndex >= 0 && vaults[activeVaultIndex]
+              ? recentFiles[vaults[activeVaultIndex].path] ?? []
+              : []
+          }
           currentFilePath={fileName}
           onSelect={(path) => {
             setQuickOpenOpen(false);

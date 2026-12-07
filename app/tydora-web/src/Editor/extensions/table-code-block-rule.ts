@@ -16,15 +16,21 @@ import type { Transaction } from "@tiptap/pm/state";
 const FORBIDDEN_BLOCK = "codeBlock";
 const CELL_NODES = new Set(["tableCell", "tableHeader"]);
 
-/** 单元格直接子级里的代码块数量（嵌套在引用块等里面的不计，插入路径不会产生） */
+/**
+ * 单元格子树内任意深度的代码块数量。
+ * 必须统计嵌套层级（引用块 / 列表里包裹的代码块），否则「粘贴 blockquote 代码块进单元格」
+ * 会出现切片判定为 true、计数却不增加，从而漏拦。
+ */
 export function countCodeBlocksInTableCell(doc: PMNode): number {
   let count = 0;
-  doc.descendants((node, _pos, parent) => {
-    if (node.type.name === FORBIDDEN_BLOCK && parent && CELL_NODES.has(parent.type.name)) {
-      count++;
-      return false;
-    }
-    return true;
+  doc.descendants((node) => {
+    if (!CELL_NODES.has(node.type.name)) return true;
+    node.descendants((child) => {
+      if (child.type.name === FORBIDDEN_BLOCK) count++;
+      return true;
+    });
+    // 单元格子树已完整统计，无需继续向下遍历
+    return false;
   });
   return count;
 }

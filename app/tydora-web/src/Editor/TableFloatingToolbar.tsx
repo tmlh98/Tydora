@@ -73,6 +73,18 @@ export function TableFloatingToolbar({ editor, tableElement, onClose }: TableFlo
       const table = state.doc.nodeAt(tablePos);
       if (!table || table.type.name !== "table") return;
 
+      // 含合并单元格时，按 child 索引搬运会丢失列语义（表格错位/丢列），直接跳过
+      let hasMergedCells = false;
+      table.descendants((node) => {
+        if (node.type.name !== "tableCell" && node.type.name !== "tableHeader") return true;
+        if ((node.attrs.colspan ?? 1) > 1 || (node.attrs.rowspan ?? 1) > 1) {
+          hasMergedCells = true;
+          return false;
+        }
+        return true;
+      });
+      if (hasMergedCells) return;
+
       const { tableRow, tableCell, tableHeader } = state.schema.nodes;
       const firstRow = table.childCount > 0 ? table.child(0) : null;
       const headerType = firstRow?.firstChild?.type === tableHeader ? tableHeader : tableCell;

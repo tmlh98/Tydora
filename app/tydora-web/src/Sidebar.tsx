@@ -15,7 +15,7 @@ import { relativePath as computeRelativePath } from "./services/ImageManager";
 import { BookmarksPanel } from "./Bookmarks";
 import { RecentFilesPanel } from "./Recent";
 import { TagPanel, parseTagSearchQuery, resolveTagFileSet } from "./tags";
-import { type SidebarTab } from "./Settings";
+import { ALL_SIDEBAR_TABS, type SidebarTab } from "./Settings";
 import { FileTreeIcon } from "./SidebarFileIcons";
 import "./Sidebar.css";
 
@@ -3428,7 +3428,7 @@ export default function Sidebar({
   const [isResizing, setIsResizing] = useState(false);
   // 本侧栏可渲染的 tab 列表（顺序固定 files→recent→search→outline→bookmarks→tags）
   const visibleTabs = useMemo<SidebarTab[]>(
-    () => tabs ?? ["files", "recent", "search", "outline", "bookmarks"],
+    () => tabs ?? ALL_SIDEBAR_TABS,
     [tabs],
   );
   const [activeTab, setActiveTab] = useState<SidebarTab>(

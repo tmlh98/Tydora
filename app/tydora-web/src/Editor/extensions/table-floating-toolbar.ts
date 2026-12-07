@@ -26,12 +26,14 @@ export const TableFloatingToolbar = Extension.create({
 
       props: {
         handleDOMEvents: {
-          click: (_view, event) => {
+          click: (view, event) => {
             const target = event.target as HTMLElement;
             const table = target.closest("table");
             if (table) {
               const customEvent = new CustomEvent("table-toolbar-show", {
-                detail: { table },
+                // 带上 view：分屏时同一个 window 里有多个编辑器实例，
+                // 只有事件来源窗格应当响应，否则会弹出多个浮层
+                detail: { table, view },
                 bubbles: true,
               });
               target.dispatchEvent(customEvent);
@@ -41,14 +43,19 @@ export const TableFloatingToolbar = Extension.create({
         },
       },
 
-      view: () => ({
-        update: (view) => {
-          const pluginState = plugin.getState(view.state);
-          if (pluginState && !pluginState.inTable) {
-            window.dispatchEvent(new CustomEvent("table-toolbar-hide"));
-          }
-        },
-      }),
+      view: (editorView) => {
+        let prevInTable = !!plugin.getState(editorView.state)?.inTable;
+        return {
+          update: (view) => {
+            const inTable = !!plugin.getState(view.state)?.inTable;
+            // 仅在「离开表格」的那一次事务广播，避免任意事务误关其它窗格的浮层
+            if (prevInTable && !inTable) {
+              window.dispatchEvent(new CustomEvent("table-toolbar-hide", { detail: { view } }));
+            }
+            prevInTable = inTable;
+          },
+        };
+      },
     });
 
     return [plugin];

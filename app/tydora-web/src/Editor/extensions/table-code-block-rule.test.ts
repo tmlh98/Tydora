@@ -34,6 +34,7 @@ const schema = new Schema({
     paragraph: { group: "block", content: "text*" },
     text: { group: "inline" },
     codeBlock: { group: "block", content: "text*", code: true },
+    blockquote: { group: "block", content: "block+", defining: true },
     table: { group: "block", content: "tableRow+" },
     tableRow: { content: "(tableCell | tableHeader)*", tableRole: "row" },
     tableCell: { content: "block+", tableRole: "cell", isolating: true },
@@ -43,6 +44,7 @@ const schema = new Schema({
 
 const p = (t: string) => schema.nodes.paragraph.create(null, t ? schema.text(t) : undefined);
 const cb = (t: string) => schema.nodes.codeBlock.create(null, t ? schema.text(t) : undefined);
+const bq = (t: string) => schema.nodes.blockquote.create(null, [cb(t)]);
 const cell = (...blocks: ReturnType<typeof p>[]) => schema.nodes.tableCell.create(null, blocks);
 const row = (...cells: ReturnType<typeof cell>[]) => schema.nodes.tableRow.create(null, cells);
 const table = (...rows: ReturnType<typeof row>[]) => schema.nodes.table.create(null, rows);
@@ -96,8 +98,7 @@ assertEqual(
 );
 assertEqual(addsCodeBlockToTableCell(plainState.tr.insertText("z", cellParaPos + 1), plainDoc), false, "单元格内打字");
 assertEqual(
-  addsCodeBlockToTableCell(plainState.tr.insertText("z", cellParaPos + 1), plainDoc) &&
-    transactionCarriesCodeBlock(plainState.tr.insertText("z", cellParaPos + 1)),
+  transactionCarriesCodeBlock(plainState.tr.insertText("z", cellParaPos + 1)),
   false,
   "打字事务本身不携带代码块切片",
 );
@@ -124,6 +125,21 @@ assertEqual(
   addsCodeBlockToTableCell(plainState.tr.delete(cellParaPos, cellParaEnd), plainDoc),
   false,
   "删除单元格段落",
+);
+
+console.log("嵌套在引用块里的代码块");
+assertEqual(
+  countCodeBlocksInTableCell(docOf(table(row(cell(bq("nested")))))),
+  1,
+  "引用块里嵌套的代码块也计入违规数",
+);
+assertEqual(
+  addsCodeBlockToTableCell(
+    plainState.tr.replaceWith(cellParaPos, cellParaEnd, bq("nested")),
+    plainDoc,
+  ),
+  true,
+  "单元格内粘贴引用块包裹的代码块应拦截",
 );
 
 console.log("单元格内的非代码块块级节点不受影响");

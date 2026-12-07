@@ -894,10 +894,41 @@ const TipTapEditor = forwardRef<EditorHandle, TipTapEditorProps>(
                 dom.setAttribute("width", String(initialWidth));
               }
 
+              // asset 协议加载失败 / 超时后的统一兜底：直接读文件转 blob。
+              // 有 / 无 data-abs-path 的图片都走同一套监听，避免行为不一致。
+              const tryFsFallback = () => {
+                if (fsFallbackTried || !currentAbsPath) return;
+                fsFallbackTried = true;
+                void readImageAsBlobUrl(currentAbsPath).then((url) => {
+                  if (url) {
+                    imageObjectUrl = url;
+                    dom.src = url;
+                    console.info("[ImageView] fs fallback loaded:", currentAbsPath);
+                  } else {
+                    console.warn("[ImageView] fs fallback failed:", currentAbsPath);
+                  }
+                });
+              };
+              const attachLoadFallback = (abs: string) => {
+                currentAbsPath = abs;
+                dom.addEventListener("load", () => { imageSettled = true; });
+                dom.addEventListener("error", () => {
+                  imageSettled = true;
+                  console.warn("[ImageView] asset protocol failed, trying fs fallback:", currentAbsPath);
+                  tryFsFallback();
+                });
+                imageLoadProbeTimer = window.setTimeout(() => {
+                  if (!imageSettled) {
+                    console.warn("[ImageView] asset protocol timeout, trying fs fallback:", currentAbsPath);
+                    tryFsFallback();
+                  }
+                }, 2500);
+              };
+
               if (absPath) {
-                currentAbsPath = absPath;
                 dom.setAttribute("data-abs-path", absPath);
                 dom.src = convertFileSrc(absPath);
+                attachLoadFallback(absPath);
               } else if (src && (src.startsWith("http://") || src.startsWith("https://"))) {
                 // 网络图片：通过 Rust 后端代理下载，绕过 CORS 和 WebView2 限制。
                 // src 可能为已编码（%20）或经 decodeURIComponent 后的空格/竖线形式，
@@ -964,32 +995,8 @@ const TipTapEditor = forwardRef<EditorHandle, TipTapEditorProps>(
                 // ── 加载兜底与路径校验（异步）──
                 // 1) 渲染时 currentFilePath 可能尚未就绪（或文档目录 ≠ 仓库根），
                 //    相对路径可能解析到错误位置 → 用 fs exists 校验，必要时换基准重解析
-                // 2) asset 协议服务失败（error 或超时未加载）→ fs 直接读文件转 blob 兜底
-                const tryFsFallback = () => {
-                  if (fsFallbackTried || !currentAbsPath) return;
-                  fsFallbackTried = true;
-                  void readImageAsBlobUrl(currentAbsPath).then((url) => {
-                    if (url) {
-                      imageObjectUrl = url;
-                      dom.src = url;
-                      console.info("[ImageView] fs fallback loaded:", currentAbsPath);
-                    } else {
-                      console.warn("[ImageView] fs fallback failed:", currentAbsPath);
-                    }
-                  });
-                };
-                dom.addEventListener("load", () => { imageSettled = true; });
-                dom.addEventListener("error", () => {
-                  imageSettled = true;
-                  console.warn("[ImageView] asset protocol failed, trying fs fallback:", currentAbsPath);
-                  tryFsFallback();
-                });
-                imageLoadProbeTimer = window.setTimeout(() => {
-                  if (!imageSettled) {
-                    console.warn("[ImageView] asset protocol timeout, trying fs fallback:", currentAbsPath);
-                    tryFsFallback();
-                  }
-                }, 2500);
+                // 2) asset 协议服务失败（error 或超时未加载）→ 统一走 fs 兜底
+                attachLoadFallback(resolvedPath);
 
                 void (async () => {
                   try {
@@ -1468,10 +1475,11 @@ const TipTapEditor = forwardRef<EditorHandle, TipTapEditorProps>(
           onChangeRef.current(md);
         }
 
-        const text = ed.getText();
-        const count = editorSettingsRef.current?.counterType === "markdown"
+        const counterType = editorSettingsRef.current?.counterType;
+        // markdown 计数直接复用已序列化的 md，避免再做一次全文遍历
+        const count = counterType === "markdown"
           ? (md ?? "").length
-          : text.replace(/\s/g, "").length;
+          : ed.getText().replace(/\s/g, "").length;
         onWordCountRef.current?.(count);
 
         // 全选后删除会把文档清空：部分浏览器下视图的 DOM 选区会失同步，
@@ -1768,18 +1776,22 @@ const TipTapEditor = forwardRef<EditorHandle, TipTapEditorProps>(
         },
         handleDrop: (_view: any, event: DragEvent) => {
           const files = event.dataTransfer?.files;
-          if (!files) return false;
+          if (!files || files.length === 0) return false;
 
           const imageExts = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif", "ico"]);
-          for (const file of files) {
+          const images = Array.from(files).filter((file) => {
             const ext = file.name.split(".").pop()?.toLowerCase() || "";
-            if (imageExts.has(ext) || file.type.startsWith("image/")) {
-              event.preventDefault();
-              handleImageFile(file);
-              return true;
-            }
-          }
-          return false;
+            return imageExts.has(ext) || file.type.startsWith("image/");
+          });
+          if (images.length === 0) return false;
+
+          event.preventDefault();
+          // 串行插入：每张图的落盘位置都基于上一张插入后的选区，保持拖入顺序
+          void images.reduce<Promise<void>>(
+            (p, file) => p.then(() => handleImageFile(file)),
+            Promise.resolve(),
+          );
+          return true;
         },
         clipboardTextSerializer: (content: any) => {
           return content.content.textBetween(0, content.content.size, '\n', '\n');
@@ -1791,6 +1803,9 @@ const TipTapEditor = forwardRef<EditorHandle, TipTapEditorProps>(
     // 图片处理
     const handleImageFile = useCallback(async (file: File) => {
       if (!editor) return;
+      const editorAtStart = editor;
+      // 记录粘贴/拖入时的位置：await 落盘后即使光标已移动，也插回原处
+      const insertPos = Math.min(editorAtStart.state.selection.from, editorAtStart.state.doc.content.size);
 
       // 存储设置以 localStorage 为准实时读取（设置弹框内改完立即生效），
       // props 快照仅作为兜底，避免使用到启动时的旧配置
@@ -1807,11 +1822,22 @@ const TipTapEditor = forwardRef<EditorHandle, TipTapEditorProps>(
           activeVaultPathRef.current ?? null
         );
 
-        editor.chain().focus().setImage({
-          src: result.markdownRef,
-          alt: file.name,
-          "data-abs-path": result.savedPath,
-        } as any).run();
+        // 等待期间编辑器可能已被销毁（切文件 / 关窗格）：此时不再插入，
+        // 避免抛错或把图片写进其它文档
+        if (editorAtStart.isDestroyed) return;
+        const pos = Math.min(insertPos, editorAtStart.state.doc.content.size);
+        editorAtStart
+          .chain()
+          .focus()
+          .insertContentAt(pos, {
+            type: "image",
+            attrs: {
+              src: result.markdownRef,
+              alt: file.name,
+              "data-abs-path": result.savedPath,
+            },
+          })
+          .run();
       } catch (e) {
         // 用户取消了目录选择，静默忽略
         if (e instanceof ImageSaveCancelledError) return;
@@ -1968,11 +1994,15 @@ const TipTapEditor = forwardRef<EditorHandle, TipTapEditorProps>(
     useEffect(() => {
       const handleTableToolbarShow = (e: Event) => {
         const customEvent = e as CustomEvent;
+        // 分屏时同一个 window 里有多个编辑器：只响应自己 view 广播的事件
+        if (customEvent.detail?.view !== editor?.view) return;
         if (customEvent.detail?.table && editor) {
           setTableToolbar({ table: customEvent.detail.table });
         }
       };
-      const handleTableToolbarHide = () => {
+      const handleTableToolbarHide = (e: Event) => {
+        const customEvent = e as CustomEvent;
+        if (customEvent.detail?.view !== editor?.view) return;
         setTableToolbar(null);
       };
       window.addEventListener("table-toolbar-show", handleTableToolbarShow);
